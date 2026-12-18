@@ -1,0 +1,98 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # NGINX (and the "nginx:alpine" the Dockerfile is based on) moves on its own, so notice when that breaks us
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: 'bash -Eeuo pipefail -x {0}'
+
+jobs:
+  integration:
+    name: test/run.sh
+    runs-on: ubuntu-latest
+    steps:
+      - uses: tianon/actions/checkout/composite@HEAD
+
+      # we need NGINX 1.27.3+ (for the "resolve" parameter of "upstream ... server"), which is newer than what Ubuntu ships
+      - name: Install NGINX (mainline) from nginx.org
+        run: |
+          sudo install -d -m 0755 /usr/share/keyrings
+          curl -fsSL https://nginx.org/keys/nginx_signing.key | sudo gpg --dearmor -o /usr/share/keyrings/nginx-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/mainline/ubuntu $(lsb_release -cs) nginx" | sudo tee /etc/apt/sources.list.d/nginx.list
+          sudo apt-get update
+          sudo apt-get install -y nginx
+          # (the tests run their own throwaway instances, so the packaged one has no business running)
+          sudo systemctl disable --now nginx || true
+          nginx -v
+
+      - run: test/run.sh
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: tianon/actions/checkout/composite@HEAD
+
+      # the Dockerfile ends with "nginx-debug -t", so a build that works means the configuration in the image is valid
+      - run: docker build --pull --tag squignix .
+
+      # ... and this makes sure the image's templating and symlinks really do result in a working server
+      - name: Run the image
+        run: |
+          docker run --detach --name squignix --publish 8080:80 squignix
+          for _ in $(seq 20); do
+            curl -fsS http://localhost:8080/__squignix_health__ && exit 0
+            sleep 0.5
+          done
+          docker logs squignix
+          exit 1
+
+      # the tests are in the image too, so this is also what proves they work from there (which is not the same environment as the other job: Alpine, as root, in a container)
+      - run: docker run --rm squignix squignix-test
+
+  plain-nginx:
+    name: plain ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Debian and Alpine, on both of the release lines (every one of them is new enough for the "resolve" parameter)
+        image:
+          - nginx:stable
+          - nginx:mainline
+          - nginx:stable-alpine
+          - nginx:mainline-alpine
+    steps:
+      - uses: tianon/actions/checkout/composite@HEAD
+
+      # not our image at all: a stock "nginx" with this checkout mounted in (read-only), which installs what the tests need and then runs them
+      - run: docker run --pull=always --rm --volume "$PWD":/etc/nginx/conf.d/squignix:ro "$IMAGE" /etc/nginx/conf.d/squignix/test/in-docker.sh
+        env:
+          IMAGE: ${{ matrix.image }}
+
+  old-nginx:
+    name: old ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # the mainline release right before "resolve" in "upstream" arrived (1.27.3), and the last of the stable line before that
+        image:
+          - nginx:1.27.2
+          - nginx:1.26.3
+    steps:
+      - uses: tianon/actions/checkout/composite@HEAD
+
+      # everything except the Debian snapshot support has to be accepted by these, and the Debian snapshot support has to be refused (for the right reason), which is what the README promises
+      - run: docker run --pull=always --rm --volume "$PWD":/etc/nginx/conf.d/squignix:ro "$IMAGE" sh /etc/nginx/conf.d/squignix/test/check-config.sh
+        env:
+          IMAGE: ${{ matrix.image }}
